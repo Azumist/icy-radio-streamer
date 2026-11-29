@@ -21,7 +21,10 @@ private:
 
 	drmp3dec dec;
 	uint8_t staging[STAGING_CAPACITY];
-	int staged = 0;
+	// unread bytes are [staging_start, staging_end); they are moved to the front only once staging_start
+	// passes the middle, instead of after every frame
+	int staging_start = 0;
+	int staging_end = 0;
 
 protected:
 	static void _bind_methods();

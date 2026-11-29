@@ -12,7 +12,7 @@
 	<description>
 		[IcyAudioDecoder] is the base class for audio stream decoders. It handles the whole path from encoded data to audio frames:
 		- incoming encoded data is stored in a fixed 128 KiB buffer (about 8 seconds at 128 kbps). If the buffer is full, the oldest bytes are dropped and [signal buffer_overrun] is emitted. This keeps playback close to live after a stall.
-		- [method process_audio] decodes the data one codec frame at a time and pushes the result into an [AudioStreamGeneratorPlayback].
+		- [method process_audio] decodes the data one codec frame at a time, as much as fits in the [AudioStreamGeneratorPlayback], and pushes all of it into the playback at once.
 		- it tracks the buffering state and emits signals when buffering starts and finishes.
 		Decoding starts only after about one second of encoded data is buffered (see [method set_bitrate_hint]). When the codec runs out of data, the same amount is buffered again before decoding continues. The format of the first decoded frame is reported through [signal stream_info_ready]. Format changes during the stream are described there.
 		[IcyHttpStream] creates a decoder for the server's content type by itself, and [IcyRadioPlayer] does all the remaining steps, so most users do not use this class directly.

@@ -48,6 +48,8 @@ private:
 
 	enum class PollStep {
 		KEEP_POLLING,
+		// a full chunk was read, so more is likely waiting in the socket; skip the poll interval
+		POLL_IMMEDIATELY,
 		STOP
 	};
 

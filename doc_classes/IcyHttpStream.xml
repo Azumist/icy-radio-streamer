@@ -14,6 +14,8 @@
 		After the response headers are received, the stream creates an [IcyAudioDecoder] for the [code]Content-Type[/code] header (see [method IcyAudioDecoder.create_for_mime_type]), sets the bitrate from the [code]icy-br[/code] header on it, and sends all downloaded data to it. Get the decoder with [method get_audio_decoder] in the [signal connection_opened] handler. If no decoder is registered for the content type, the connection is closed with [constant RESULT_UNSUPPORTED_FORMAT]. If a decoder was set with [method set_audio_decoder], that one is used instead.
 		SHOUTcast v1 servers answer with an [code]ICY 200 OK[/code] line instead of an HTTP status line. These are accepted, and the ICY status code is returned by [method get_response_code] like an HTTP code.
 		The class can also parse ICY metadata embedded in the stream, and emits signals for connection changes and metadata. [IcyRadioPlayer] combines this class with a player node for the common case.
+
+		[b]Note:[/b] All methods must be called from the main thread. Signals are always emitted on the main thread, and signals left over from a connection that was cancelled or replaced by a new [method request] are not emitted.
 	</description>
 
 	<tutorials>
@@ -79,7 +81,7 @@
 			<return type="bool" />
 
 			<description>
-				Returns [code]true[/code] if a request is currently active or data is being streamed. Becomes [code]false[/code] again once the stream ends for any reason, so [method request] can be called again without an explicit [method cancel_request].
+				Returns [code]true[/code] if a request is currently active or data is being streamed. Becomes [code]false[/code] again once the stream ends for any reason, at the moment [signal connection_closed] is emitted, so [method request] can be called again from its handler without an explicit [method cancel_request].
 			</description>
 		</method>
 
@@ -95,7 +97,7 @@
 			<return type="int" />
 
 			<description>
-				Returns the HTTP status code of the last response, or [code]0[/code] if no response has been received yet.
+				Returns the HTTP status code of the last response, or [code]0[/code] if no response has been received yet. Redirects and failed responses count as responses, and the value is kept after [method cancel_request] until the next [method request].
 				Useful for telling apart failures reported as [constant RESULT_REQUEST_FAILED] (e.g. [code]404[/code], [code]403[/code], [code]503[/code]).
 			</description>
 		</method>
@@ -104,7 +106,7 @@
 			<return type="IcyAudioDecoder" />
 
 			<description>
-				Returns the decoder that receives the data of the current connection: either the one the stream created for the content type, or the one set with [method set_audio_decoder]. Available from the [signal connection_opened] handler on. [code]null[/code] before the first connection is open.
+				Returns the decoder that receives the data of the current connection: either the one the stream created for the content type, or the one set with [method set_audio_decoder]. Available from the [signal connection_opened] handler on. Until then, it returns the decoder set with [method set_audio_decoder], or [code]null[/code] if none was set; [method request] clears the decoder of the previous connection.
 			</description>
 		</method>
 

@@ -188,13 +188,17 @@ void IcyAudioDecoder::reset() {
 	buffering_progress = 0.0f;
 }
 
+// the playback's free space is queried once and tracked locally, so a tick costs two get_frames_available()
+// calls and one push_buffer() no matter how many batches it decodes
 void IcyAudioDecoder::process_audio() {
+	int room = _get_frames_available();
+
 	while (true) {
 		if (pending.frames == 0) {
 			// the first batch is decoded before a playback is required: its format is announced through
 			// stream_info_ready so the caller can size the generator (mix_rate) and only then hand over a
 			// correctly sized playback
-			if (is_stream_info_known && !_has_room_for_batch()) { break; }
+			if (is_stream_info_known && room <= 0) { break; }
 
 			if (is_decode_gated) {
 				std::lock_guard<std::mutex> lock(buffer_mutex);
@@ -213,6 +217,7 @@ void IcyAudioDecoder::process_audio() {
 			if (pending.channels < 1 || pending.channels > MAX_CHANNELS || pending.frames > MAX_BATCH_FRAMES) {
 				const String message = "IcyAudioDecoder: codec returned an invalid batch (" + itos(pending.frames) + " frames, " + itos(pending.channels) + " channels)";
 				pending.frames = 0;
+				_flush_queued_frames();
 				ERR_FAIL_MSG(message);
 			}
 		}
@@ -221,22 +226,29 @@ void IcyAudioDecoder::process_audio() {
 		// live playback, so this goes back to the caller through stream_info_ready; a channel change is absorbed
 		// below, because the conversion uses the batch's own layout
 		if (pending.sample_rate != stream_sample_rate) {
+			// what is queued was decoded at the old rate and belongs to the old playback
+			_flush_queued_frames();
 			_announce_stream_info();
+			room = _get_frames_available();
 		}
 		stream_channels = pending.channels;
 
 		// the batch stays pending until a playback with room for it has been set
-		if (!_has_room_for_batch()) { break; }
-		_push_pending_batch();
+		if (pending.frames > room) { break; }
+		_queue_pending_batch();
+		room -= pending.frames;
+		pending.frames = 0;
 	}
+
+	_flush_queued_frames();
 
 	// evaluated after the loop so the state describes the generator as this tick leaves it: an underrun
 	// that was refilled above reports buffering_finished now instead of one tick later
 	update_buffering_state();
 }
 
-bool IcyAudioDecoder::_has_room_for_batch() const {
-	return playback.is_valid() && playback->get_frames_available() >= MAX_BATCH_FRAMES;
+int IcyAudioDecoder::_get_frames_available() const {
+	return playback.is_valid() ? playback->get_frames_available() : 0;
 }
 
 void IcyAudioDecoder::_count_probe_failure() {
@@ -266,9 +278,12 @@ void IcyAudioDecoder::_announce_stream_info() {
 	emit_signal("stream_info_ready");
 }
 
-void IcyAudioDecoder::_push_pending_batch() {
-	godot_frames.resize(pending.frames);
-	Vector2 *out_ptr = godot_frames.ptrw();
+void IcyAudioDecoder::_queue_pending_batch() {
+	const int required_frames = queued_frames + pending.frames;
+	if (godot_frames.size() < required_frames) {
+		godot_frames.resize(required_frames);
+	}
+	Vector2 *out_ptr = godot_frames.ptrw() + queued_frames;
 	const float *in_ptr = pcm_buffer;
 
 	if (pending.channels == 2) {
@@ -281,8 +296,20 @@ void IcyAudioDecoder::_push_pending_batch() {
 		}
 	}
 
-	playback->push_buffer(godot_frames);
-	pending.frames = 0;
+	queued_frames = required_frames;
+}
+
+void IcyAudioDecoder::_flush_queued_frames() {
+	if (queued_frames == 0) { return; }
+
+	// push_buffer() takes the whole array, which can be larger than this tick's batches
+	if (godot_frames.size() != queued_frames) {
+		godot_frames.resize(queued_frames);
+	}
+	if (playback.is_valid()) {
+		playback->push_buffer(godot_frames);
+	}
+	queued_frames = 0;
 }
 
 void IcyAudioDecoder::update_buffering_state() {

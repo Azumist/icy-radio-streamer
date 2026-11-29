@@ -266,8 +266,11 @@ void IcyHttpStream::_thread_func() {
 				}
 			}
 
-			if (_update_connection() == PollStep::STOP) { break; }
-			OS::get_singleton()->delay_usec(POLL_INTERVAL_USEC);
+			const PollStep step = _update_connection();
+			if (step == PollStep::STOP) { break; }
+			if (step == PollStep::KEEP_POLLING) {
+				OS::get_singleton()->delay_usec(POLL_INTERVAL_USEC);
+			}
 		}
 	}
 
@@ -339,7 +342,7 @@ IcyHttpStream::PollStep IcyHttpStream::_update_connection() {
 		_process_chunk(chunk);
 	}
 
-	return PollStep::KEEP_POLLING;
+	return chunk.size() == READ_CHUNK_SIZE ? PollStep::POLL_IMMEDIATELY : PollStep::KEEP_POLLING;
 }
 
 IcyHttpStream::PollStep IcyHttpStream::_handle_response() {

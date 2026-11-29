@@ -54,7 +54,10 @@ private:
 	float pcm_buffer[MAX_BATCH_FRAMES * MAX_CHANNELS];
 	// a decoded batch that has not been pushed yet (pcm_buffer holds its samples); pending.frames == 0 when none
 	DecodedBatch pending;
+	// batches converted during one process_audio() call, pushed into the playback together; only the first
+	// queued_frames entries are valid
 	PackedVector2Array godot_frames;
+	int queued_frames = 0;
 	size_t byte_threshold = MIN_BYTE_THRESHOLD;
 	bool is_bitrate_hinted = false;
 	bool is_stream_info_known = false;
@@ -71,12 +74,12 @@ private:
 	static size_t _threshold_for_bitrate(int p_kbps);
 
 	// main thread only (called from process_audio())
-	bool _has_room_for_batch() const;
+	int _get_frames_available() const;
 	void _count_probe_failure();
 	// publishes the pending batch's format and emits stream_info_ready
 	void _announce_stream_info();
-	// converts the pending batch to Vector2 frames and pushes it into the playback
-	void _push_pending_batch();
+	void _queue_pending_batch();
+	void _flush_queued_frames();
 	// emits buffering_started / buffering_finished directly
 	void update_buffering_state();
 

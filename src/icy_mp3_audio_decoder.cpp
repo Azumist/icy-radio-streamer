@@ -28,15 +28,21 @@ IcyAudioDecoder::DecodedBatch IcyMp3AudioDecoder::_decode_frames(float *r_interl
 	ERR_FAIL_COND_V_MSG(p_max_frames < DRMP3_MAX_PCM_FRAMES_PER_MP3_FRAME, batch, "IcyMp3AudioDecoder: batch buffer smaller than one MP3 frame");
 
 	while (true) {
-		staged += static_cast<int>(read_encoded(staging + staged, static_cast<size_t>(STAGING_CAPACITY - staged)));
-		if (staged < MIN_LOOKAHEAD) { return batch; }
+		if (staging_start >= STAGING_CAPACITY / 2) {
+			staging_end -= staging_start;
+			memmove(staging, staging + staging_start, static_cast<size_t>(staging_end));
+			staging_start = 0;
+		}
+		staging_end += static_cast<int>(read_encoded(staging + staging_end, static_cast<size_t>(STAGING_CAPACITY - staging_end)));
+
+		const int unread = staging_end - staging_start;
+		if (unread < MIN_LOOKAHEAD) { return batch; }
 
 		drmp3dec_frame_info info;
-		const int frames = drmp3dec_decode_frame(&dec, staging, staged, r_interleaved, &info);
+		const int frames = drmp3dec_decode_frame(&dec, staging + staging_start, unread, r_interleaved, &info);
 		if (info.frame_bytes <= 0) { return batch; }
 
-		staged -= info.frame_bytes;
-		memmove(staging, staging + info.frame_bytes, static_cast<size_t>(staged));
+		staging_start += info.frame_bytes;
 
 		if (frames > 0) {
 			batch.frames = frames;
@@ -50,5 +56,6 @@ IcyAudioDecoder::DecodedBatch IcyMp3AudioDecoder::_decode_frames(float *r_interl
 
 void IcyMp3AudioDecoder::_reset_codec() {
 	drmp3dec_init(&dec);
-	staged = 0;
+	staging_start = 0;
+	staging_end = 0;
 }
