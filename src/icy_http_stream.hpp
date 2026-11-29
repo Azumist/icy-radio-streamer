@@ -15,7 +15,6 @@
 #include "icy_audio_decoder.hpp"
 #include "icy_metadata_demuxer.hpp"
 #include <cstdint>
-#include <mutex>
 
 namespace godot {
 
@@ -52,6 +51,12 @@ private:
 		STOP
 	};
 
+	enum class ConnectionPhase {
+		CONNECTING,
+		AWAITING_RESPONSE,
+		STREAMING
+	};
+
 	struct ParsedUrl {
 		String host;
 		String request_string;
@@ -60,32 +65,32 @@ private:
 		Error error = OK;
 	};
 
-	mutable std::mutex decoder_mutex;
-	std::mutex client_mutex;
-	mutable std::mutex response_state_mutex;
+	// the worker shares only these atomics and the decoder's ring with the main thread; everything else it
+	// posts through call_deferred, tagged with the generation so events from an older connection are dropped
 
-	Ref<HTTPClient> client;
 	Ref<TLSOptions> tls_options;
 	Ref<Thread> thread;
-	// guarded by decoder_mutex. The stream creates the decoder itself from the content type unless the caller
-	// supplied one through set_audio_decoder()
-	Ref<IcyAudioDecoder> audio_decoder;
-	bool is_decoder_user_supplied = false;
 
-	// guarded by response_state_mutex; read by the public getters on the main thread
+	SafeNumeric<int> downloaded;
+	SafeFlag thread_request_quit;
+
+	// only changed while no worker is running
+	uint32_t generation = 0;
+
+	// main thread only
+	real_t stall_timeout = DEFAULT_STALL_TIMEOUT;
+	bool requesting = false;
+	Ref<IcyAudioDecoder> user_decoder;
+	Ref<IcyAudioDecoder> audio_decoder;
 	PackedStringArray response_headers;
 	String content_type;
 	int response_code = 0;
 
-	SafeNumeric<int> downloaded;
-	SafeFlag thread_request_quit;
-	SafeFlag result_emitted;
-	SafeFlag requesting;
-
-	// main thread only
-	real_t stall_timeout = DEFAULT_STALL_TIMEOUT;
-
-	// written by request() before the worker starts, then touched by the worker thread only
+	// worker thread only; the main thread touches these only while the worker is stopped
+	Ref<HTTPClient> client;
+	Ref<IcyAudioDecoder> worker_decoder;
+	bool is_decoder_user_supplied = false;
+	ConnectionPhase phase = ConnectionPhase::CONNECTING;
 	String request_string;
 	String url;
 	PackedStringArray request_headers;
@@ -101,31 +106,31 @@ private:
 	int port = 0;
 	bool use_tls = false;
 	bool parse_icy_metadata = false;
-	bool request_sent = false;
 
-	// all of these run on the worker thread. Signals are routed through the message queue;
-	// audio data goes straight into the (thread-safe) decoder without deferring.
+	// worker thread
 	void _thread_func();
 	PollStep _update_connection();
 	void _process_chunk(const PackedByteArray &p_chunk);
 	void _forward_data_to_decoder(const uint8_t *p_data, int p_size);
-	void _emit_connected_deferred();
-	void _emit_metadata_deferred(const uint8_t *p_data, int p_size);
-	// also called from cancel_request() on the main thread, after the worker has been joined
+	void _post_response(int p_code, const PackedStringArray &p_headers, const String &p_content_type);
+	void _post_connected();
+	void _post_metadata(const uint8_t *p_data, int p_size);
 	void _finish_with_result(int p_status);
 
-	// caller must hold client_mutex
 	Error _connect_socket();
-	// caller must hold client_mutex; called only while response_code == 0
 	PollStep _handle_response();
-	// creates the decoder for p_content_type unless the caller supplied one; STOP if no decoder is registered
 	PollStep _attach_decoder(const String &p_content_type, int p_bitrate_kbps);
-	// caller must hold client_mutex
 	PollStep _follow_redirect(const PackedStringArray &p_headers);
 
 	static ParsedUrl _parse_url(const String &p_url);
 	void _apply_parsed_url(const ParsedUrl &p_parsed);
-	void _reset_icy_state();
+
+	// main thread, from the message queue
+	void _on_worker_response(uint32_t p_generation, int p_code, const PackedStringArray &p_headers, const String &p_content_type);
+	void _on_worker_connected(uint32_t p_generation, const Ref<IcyAudioDecoder> &p_decoder);
+	void _on_worker_metadata(uint32_t p_generation, const String &p_metadata);
+	void _on_worker_finished(uint32_t p_generation, int p_status);
+	void _stop_worker();
 
 protected:
 	static void _bind_methods();
@@ -134,8 +139,10 @@ public:
 	IcyHttpStream();
 	~IcyHttpStream();
 
+	// the public API is main thread only
 	Error request(const String &p_url, real_t p_connect_timeout = DEFAULT_CONNECT_TIMEOUT, bool p_parse_metadata = false, const PackedStringArray &p_custom_headers = PackedStringArray());
 	void cancel_request();
+	// true until connection_closed has been emitted for the current request
 	bool is_requesting() const;
 	// read by request(); takes effect on the next request
 	void set_stall_timeout(real_t p_seconds);

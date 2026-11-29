@@ -168,8 +168,7 @@ void IcyRadioPlayer::_on_connection_opened() {
 }
 
 void IcyRadioPlayer::_on_connection_closed(int p_result) {
-	// stop() and _on_stream_error() have already put the node in the state they wanted; the signal is deferred,
-	// so a result from a connection that was cancelled in the meantime can also still arrive here
+	// stop() and _on_stream_error() have already set the state they want
 	if (p_result == IcyHttpStream::RESULT_CANCELLED || state == STATE_IDLE || state == STATE_FAILED) { return; }
 
 	Node *player = _get_player();

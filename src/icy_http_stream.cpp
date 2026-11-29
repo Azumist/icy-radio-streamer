@@ -10,7 +10,6 @@
 #include "godot_cpp/variant/packed_byte_array.hpp"
 #include "godot_cpp/variant/packed_string_array.hpp"
 #include <cstdint>
-#include <mutex>
 
 using namespace godot;
 
@@ -22,11 +21,13 @@ IcyHttpStream::IcyHttpStream() {
 }
 
 IcyHttpStream::~IcyHttpStream() {
+	_stop_worker();
+	client->close();
+}
+
+// HTTPClient never blocks, so the worker sees the flag within one poll interval
+void IcyHttpStream::_stop_worker() {
 	thread_request_quit.set();
-	{
-		std::lock_guard<std::mutex> lock(client_mutex);
-		client->close();
-	}
 	if (thread.is_valid() && thread->is_started()) {
 		thread->wait_to_finish();
 	}
@@ -134,31 +135,31 @@ Error IcyHttpStream::_connect_socket() {
 	return client->connect_to_host(url, port, use_tls ? tls_options : nullptr);
 }
 
-void IcyHttpStream::_reset_icy_state() {
-	icy_demuxer.reset(0);
-}
-
 Error IcyHttpStream::request(const String &p_url, real_t p_connect_timeout, bool p_parse_metadata, const PackedStringArray &p_custom_headers) {
-	if (requesting.is_set()) { return ERR_BUSY; }
+	if (requesting) { return ERR_BUSY; }
 
 	ParsedUrl parsed = _parse_url(p_url);
 	if (parsed.error != OK) { return parsed.error; }
 
+	// a finished worker may not have returned yet
 	if (thread->is_started()) {
 		thread->wait_to_finish();
 	}
 
+	++generation;
+
 	_apply_parsed_url(parsed);
 
-	request_sent = false;
+	phase = ConnectionPhase::CONNECTING;
 	redirections = 0;
 	downloaded.set(0);
-	{
-		std::lock_guard<std::mutex> lock(response_state_mutex);
-		content_type = "";
-		response_code = 0;
-		response_headers.clear();
-	}
+	content_type = "";
+	response_code = 0;
+	response_headers.clear();
+
+	audio_decoder = user_decoder;
+	worker_decoder = user_decoder;
+	is_decoder_user_supplied = user_decoder.is_valid();
 
 	parse_icy_metadata = p_parse_metadata;
 	timeout_msec = static_cast<uint64_t>(p_connect_timeout * MSEC_PER_SEC);
@@ -173,48 +174,34 @@ Error IcyHttpStream::request(const String &p_url, real_t p_connect_timeout, bool
 	}
 	request_headers.append_array(p_custom_headers);
 
-	_reset_icy_state();
+	icy_demuxer.reset(0);
 
-	requesting.set();
+	requesting = true;
 	thread_request_quit.clear();
-	result_emitted.clear();
 
 	Error err = thread->start(callable_mp(this, &IcyHttpStream::_thread_func));
 	if (err != OK) {
-		requesting.clear();
+		requesting = false;
 	}
 	ERR_FAIL_COND_V_MSG(err != OK, err, "IcyHttpStream: could not start the network thread.");
 
 	return OK;
 }
 
+// a result still in the message queue is dropped in favour of RESULT_CANCELLED
 void IcyHttpStream::cancel_request() {
-	if (!is_requesting()) { return; }
+	if (!requesting) { return; }
 
-	thread_request_quit.set();
-	{
-		std::lock_guard<std::mutex> lock(client_mutex);
-		client->close();
-	}
+	_stop_worker();
+	client->close();
 
-	if (thread.is_valid() && thread->is_started()) {
-		thread->wait_to_finish();
-	}
-
-	requesting.clear();
-	request_sent = false;
-	{
-		std::lock_guard<std::mutex> lock(response_state_mutex);
-		response_code = 0;
-	}
-
-	if (!result_emitted.is_set()) {
-		_finish_with_result(RESULT_CANCELLED);
-	}
+	++generation;
+	requesting = false;
+	call_deferred("emit_signal", "connection_closed", RESULT_CANCELLED);
 }
 
 bool IcyHttpStream::is_requesting() const {
-	return requesting.is_set();
+	return requesting;
 }
 
 void IcyHttpStream::set_stall_timeout(real_t p_seconds) {
@@ -226,28 +213,25 @@ real_t IcyHttpStream::get_stall_timeout() const {
 }
 
 String IcyHttpStream::get_content_mime_type() const {
-	std::lock_guard<std::mutex> lock(response_state_mutex);
 	return content_type;
 }
 
 int IcyHttpStream::get_response_code() const {
-	std::lock_guard<std::mutex> lock(response_state_mutex);
 	return response_code;
 }
 
 void IcyHttpStream::set_audio_decoder(const Ref<IcyAudioDecoder> p_decoder) {
-	std::lock_guard<std::mutex> lock(decoder_mutex);
-	audio_decoder = p_decoder;
-	is_decoder_user_supplied = p_decoder.is_valid();
+	user_decoder = p_decoder;
+	if (!requesting) {
+		audio_decoder = p_decoder;
+	}
 }
 
 Ref<IcyAudioDecoder> IcyHttpStream::get_audio_decoder() const {
-	std::lock_guard<std::mutex> lock(decoder_mutex);
 	return audio_decoder;
 }
 
 PackedStringArray IcyHttpStream::get_response_headers() const {
-	std::lock_guard<std::mutex> lock(response_state_mutex);
 	return response_headers;
 }
 
@@ -256,7 +240,6 @@ int IcyHttpStream::get_downloaded_bytes() const {
 }
 
 Dictionary IcyHttpStream::get_response_headers_as_dictionary() const {
-	std::lock_guard<std::mutex> lock(response_state_mutex);
 	Dictionary dict;
 
 	for (int i = 0; i < response_headers.size(); ++i) {
@@ -271,13 +254,7 @@ Dictionary IcyHttpStream::get_response_headers_as_dictionary() const {
 }
 
 void IcyHttpStream::_thread_func() {
-	Error err;
-	{
-		std::lock_guard<std::mutex> lock(client_mutex);
-		err = _connect_socket();
-	}
-
-	if (err != OK) {
+	if (_connect_socket() != OK) {
 		_finish_with_result(RESULT_CANT_CONNECT);
 	} else {
 		while (!thread_request_quit.is_set()) {
@@ -294,73 +271,65 @@ void IcyHttpStream::_thread_func() {
 		}
 	}
 
-	requesting.clear();
+	client->close();
 }
 
 IcyHttpStream::PollStep IcyHttpStream::_update_connection() {
 	PackedByteArray chunk;
-	{
-		std::lock_guard<std::mutex> lock(client_mutex);
-		HTTPClient::Status current_status = client->get_status();
+	HTTPClient::Status current_status = client->get_status();
 
-		switch(current_status) {
-			case HTTPClient::STATUS_DISCONNECTED: {
-				_finish_with_result(RESULT_DISCONNECTED);
+	switch(current_status) {
+		case HTTPClient::STATUS_DISCONNECTED: {
+			_finish_with_result(RESULT_DISCONNECTED);
+			return PollStep::STOP;
+		}
+		case HTTPClient::STATUS_RESOLVING:
+		case HTTPClient::STATUS_CONNECTING:
+		case HTTPClient::STATUS_REQUESTING: {
+			client->poll();
+			return PollStep::KEEP_POLLING;
+		}
+		case HTTPClient::STATUS_CANT_RESOLVE: {
+			_finish_with_result(RESULT_CANT_RESOLVE);
+			return PollStep::STOP;
+		}
+		case HTTPClient::STATUS_CANT_CONNECT: {
+			_finish_with_result(RESULT_CANT_CONNECT);
+			return PollStep::STOP;
+		}
+		case HTTPClient::STATUS_CONNECTED: {
+			if (phase != ConnectionPhase::CONNECTING) {
+				// reached end of chunked transfer or standard stream (unlikely for icecast unless it disconnects)
+				_finish_with_result(RESULT_STREAM_FINISHED);
 				return PollStep::STOP;
 			}
-			case HTTPClient::STATUS_RESOLVING:
-			case HTTPClient::STATUS_CONNECTING:
-			case HTTPClient::STATUS_REQUESTING: {
-				client->poll();
-				return PollStep::KEEP_POLLING;
-			}
-			case HTTPClient::STATUS_CANT_RESOLVE: {
-				_finish_with_result(RESULT_CANT_RESOLVE);
-				return PollStep::STOP;
-			}
-			case HTTPClient::STATUS_CANT_CONNECT: {
-				_finish_with_result(RESULT_CANT_CONNECT);
-				return PollStep::STOP;
-			}
-			case HTTPClient::STATUS_CONNECTED: {
-				if (request_sent) {
-					// reached end of chunked transfer or standard stream (unlikely for icecast unless it disconnects)
-					_finish_with_result(RESULT_STREAM_FINISHED);
-					return PollStep::STOP;
-				}
 
-				Error err = client->request(HTTPClient::METHOD_GET, request_string, request_headers);
-				if (err != OK) {
-					_finish_with_result(RESULT_CONNECTION_ERROR);
-					return PollStep::STOP;
-				}
-
-				request_sent = true;
-				return PollStep::KEEP_POLLING;
-			}
-			case HTTPClient::STATUS_BODY: {
-				bool response_pending;
-				{
-					std::lock_guard<std::mutex> lock(response_state_mutex);
-					response_pending = response_code == 0;
-				}
-				if (request_sent && response_pending) {
-					if (_handle_response() == PollStep::STOP) { return PollStep::STOP; }
-				}
-
-				client->poll();
-				if (client->get_status() != HTTPClient::STATUS_BODY) {
-					return PollStep::KEEP_POLLING;
-				}
-
-				chunk = client->read_response_body_chunk();
-				break;
-			}
-			case HTTPClient::STATUS_CONNECTION_ERROR:
-			case HTTPClient::STATUS_TLS_HANDSHAKE_ERROR: {
+			Error err = client->request(HTTPClient::METHOD_GET, request_string, request_headers);
+			if (err != OK) {
 				_finish_with_result(RESULT_CONNECTION_ERROR);
 				return PollStep::STOP;
 			}
+
+			phase = ConnectionPhase::AWAITING_RESPONSE;
+			return PollStep::KEEP_POLLING;
+		}
+		case HTTPClient::STATUS_BODY: {
+			if (phase == ConnectionPhase::AWAITING_RESPONSE) {
+				if (_handle_response() == PollStep::STOP) { return PollStep::STOP; }
+			}
+
+			client->poll();
+			if (client->get_status() != HTTPClient::STATUS_BODY) {
+				return PollStep::KEEP_POLLING;
+			}
+
+			chunk = client->read_response_body_chunk();
+			break;
+		}
+		case HTTPClient::STATUS_CONNECTION_ERROR:
+		case HTTPClient::STATUS_TLS_HANDSHAKE_ERROR: {
+			_finish_with_result(RESULT_CONNECTION_ERROR);
+			return PollStep::STOP;
 		}
 	}
 
@@ -386,25 +355,10 @@ IcyHttpStream::PollStep IcyHttpStream::_handle_response() {
 	if (new_response_code == 0 && new_headers.size() > 0 && new_headers[0].begins_with("ICY ")) {
 		new_response_code = new_headers[0].get_slicec(' ', 1).to_int();
 	}
-	{
-		std::lock_guard<std::mutex> lock(response_state_mutex);
-		response_headers = new_headers;
-		response_code = new_response_code;
-	}
-
-	const bool is_redirect = new_response_code == 301 || new_response_code == 302 || new_response_code == 303
-			|| new_response_code == 307 || new_response_code == 308;
-	if (is_redirect) {
-		return _follow_redirect(new_headers);
-	}
-
-	if (new_response_code < 200 || new_response_code >= 300) {
-		_finish_with_result(RESULT_REQUEST_FAILED);
-		return PollStep::STOP;
-	}
 
 	String new_content_type;
 	int bitrate_kbps = 0;
+	int metaint = 0;
 
 	for (int i = 0; i < new_headers.size(); ++i) {
 		const int sep = new_headers[i].find(":");
@@ -414,15 +368,33 @@ IcyHttpStream::PollStep IcyHttpStream::_handle_response() {
 
 		if (key == "content-type") {
 			new_content_type = value;
-		} else if (key == "icy-metaint" && parse_icy_metadata) {
-			icy_demuxer.reset(value.to_int());
+		} else if (key == "icy-metaint") {
+			metaint = value.to_int();
 		} else if (key == "icy-br") {
 			bitrate_kbps = value.to_int();
 		}
 	}
-	{
-		std::lock_guard<std::mutex> lock(response_state_mutex);
-		content_type = new_content_type;
+
+	// posted for redirects and failures too, so connection_closed handlers can read the code
+	_post_response(new_response_code, new_headers, new_content_type);
+
+	const bool is_redirect = new_response_code == 301 
+		|| new_response_code == 302 
+		|| new_response_code == 303
+		|| new_response_code == 307 
+		|| new_response_code == 308;
+		
+	if (is_redirect) {
+		return _follow_redirect(new_headers);
+	}
+
+	if (new_response_code < 200 || new_response_code >= 300) {
+		_finish_with_result(RESULT_REQUEST_FAILED);
+		return PollStep::STOP;
+	}
+
+	if (parse_icy_metadata) {
+		icy_demuxer.reset(metaint);
 	}
 
 	if (_attach_decoder(new_content_type, bitrate_kbps) == PollStep::STOP) { return PollStep::STOP; }
@@ -430,20 +402,17 @@ IcyHttpStream::PollStep IcyHttpStream::_handle_response() {
 	// headers are in: from here on the timeout watches for a stalled body instead of a slow connect
 	timeout_msec = stall_timeout_msec;
 	timeout_start_msec = Time::get_singleton()->get_ticks_msec();
+	phase = ConnectionPhase::STREAMING;
 
-	_emit_connected_deferred();
+	_post_connected();
 
 	return PollStep::KEEP_POLLING;
 }
 
-// The registry is read-only after init and the new decoder is invisible to everyone until it is published under
-// decoder_mutex, so creating it here on the worker thread is safe. The first body byte then lands in a ring that
-// exists, instead of being dropped while connection_opened waits in the message queue
+// created on the worker so the first body byte lands in a ring instead of being dropped while connection_opened
+// waits in the message queue; the registry is read-only after init
 IcyHttpStream::PollStep IcyHttpStream::_attach_decoder(const String &p_content_type, int p_bitrate_kbps) {
-	{
-		std::lock_guard<std::mutex> lock(decoder_mutex);
-		if (is_decoder_user_supplied) { return PollStep::KEEP_POLLING; }
-	}
+	if (is_decoder_user_supplied) { return PollStep::KEEP_POLLING; }
 
 	Ref<IcyAudioDecoder> decoder = IcyAudioDecoder::create_for_mime_type(p_content_type);
 	if (decoder.is_null()) {
@@ -455,12 +424,10 @@ IcyHttpStream::PollStep IcyHttpStream::_attach_decoder(const String &p_content_t
 		decoder->set_bitrate_hint(p_bitrate_kbps);
 	}
 
-	std::lock_guard<std::mutex> lock(decoder_mutex);
-	audio_decoder = decoder;
+	worker_decoder = decoder;
 	return PollStep::KEEP_POLLING;
 }
 
-// KEEP_POLLING once the follow-up request is in flight, STOP if a terminal result was emitted
 IcyHttpStream::PollStep IcyHttpStream::_follow_redirect(const PackedStringArray &p_headers) {
 	if (redirections >= MAX_REDIRECTIONS) {
 		_finish_with_result(RESULT_REDIRECT_LIMIT_REACHED);
@@ -498,15 +465,10 @@ IcyHttpStream::PollStep IcyHttpStream::_follow_redirect(const PackedStringArray 
 		return PollStep::STOP;
 	}
 
-	request_sent = false;
-	{
-		std::lock_guard<std::mutex> lock(response_state_mutex);
-		response_code = 0;
-		content_type = "";
-	}
+	phase = ConnectionPhase::CONNECTING;
 	downloaded.set(0);
 	++redirections;
-	_reset_icy_state();
+	icy_demuxer.reset(0);
 
 	return PollStep::KEEP_POLLING;
 }
@@ -515,34 +477,26 @@ IcyHttpStream::PollStep IcyHttpStream::_follow_redirect(const PackedStringArray 
 void IcyHttpStream::_process_chunk(const PackedByteArray &p_chunk) {
 	icy_demuxer.feed(p_chunk.ptr(), p_chunk.size(),
 			[this](const uint8_t *p_data, int p_size) { _forward_data_to_decoder(p_data, p_size); },
-			[this](const uint8_t *p_data, int p_size) { _emit_metadata_deferred(p_data, p_size); });
-}
-
-void IcyHttpStream::_emit_connected_deferred() {
-	call_deferred("emit_signal", "connection_opened");
-}
-
-// emits connection_closed on the main thread and asks the worker loop to exit
-void IcyHttpStream::_finish_with_result(int p_status) {
-	result_emitted.set();
-	thread_request_quit.set();
-	// cleared before the signal is queued so a connection_closed handler can call request() again
-	// without hitting ERR_BUSY; request() joins the still-running worker via wait_to_finish()
-	requesting.clear();
-	call_deferred("emit_signal", "connection_closed", p_status);
+			[this](const uint8_t *p_data, int p_size) { _post_metadata(p_data, p_size); });
 }
 
 // not deferred on purpose: the decoder is thread-safe and audio data must not wait a frame in the message queue
 void IcyHttpStream::_forward_data_to_decoder(const uint8_t *p_data, int p_size) {
-	std::lock_guard<std::mutex> lock(decoder_mutex);
-
-	if (audio_decoder.is_valid()) {
-		audio_decoder->push_encoded_data(p_data, static_cast<size_t>(p_size));
+	if (worker_decoder.is_valid()) {
+		worker_decoder->push_encoded_data(p_data, static_cast<size_t>(p_size));
 	}
 }
 
+void IcyHttpStream::_post_response(int p_code, const PackedStringArray &p_headers, const String &p_content_type) {
+	callable_mp(this, &IcyHttpStream::_on_worker_response).call_deferred(generation, p_code, p_headers, p_content_type);
+}
+
+void IcyHttpStream::_post_connected() {
+	callable_mp(this, &IcyHttpStream::_on_worker_connected).call_deferred(generation, worker_decoder);
+}
+
 // string decoding and cleanup happen here on the worker thread, only the emit is deferred
-void IcyHttpStream::_emit_metadata_deferred(const uint8_t *p_data, int p_size) {
+void IcyHttpStream::_post_metadata(const uint8_t *p_data, int p_size) {
 	String meta_str;
 	if (meta_str.parse_utf8(reinterpret_cast<const char *>(p_data), p_size) != OK) {
 		// some SHOUTcast v1 servers send Latin-1; every byte maps to the code point of the same value
@@ -554,6 +508,36 @@ void IcyHttpStream::_emit_metadata_deferred(const uint8_t *p_data, int p_size) {
 	// icecast pads metadata with null bytes, strip before emitting
 	String clean_meta = meta_str.strip_edges().replace(String::chr(0), "");
 	if (!clean_meta.is_empty()) {
-		call_deferred("emit_signal", "metadata_received", clean_meta);
+		callable_mp(this, &IcyHttpStream::_on_worker_metadata).call_deferred(generation, clean_meta);
 	}
+}
+
+void IcyHttpStream::_finish_with_result(int p_status) {
+	thread_request_quit.set();
+	callable_mp(this, &IcyHttpStream::_on_worker_finished).call_deferred(generation, p_status);
+}
+
+void IcyHttpStream::_on_worker_response(uint32_t p_generation, int p_code, const PackedStringArray &p_headers, const String &p_content_type) {
+	if (p_generation != generation) { return; }
+	response_code = p_code;
+	response_headers = p_headers;
+	content_type = p_content_type;
+}
+
+void IcyHttpStream::_on_worker_connected(uint32_t p_generation, const Ref<IcyAudioDecoder> &p_decoder) {
+	if (p_generation != generation) { return; }
+	audio_decoder = p_decoder;
+	emit_signal("connection_opened");
+}
+
+void IcyHttpStream::_on_worker_metadata(uint32_t p_generation, const String &p_metadata) {
+	if (p_generation != generation) { return; }
+	emit_signal("metadata_received", p_metadata);
+}
+
+// cleared before emitting so a handler can call request() again
+void IcyHttpStream::_on_worker_finished(uint32_t p_generation, int p_status) {
+	if (p_generation != generation) { return; }
+	requesting = false;
+	emit_signal("connection_closed", p_status);
 }
